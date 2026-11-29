@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Omarchy Turntable — YouTube Music Bridge</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 280px;
+      padding: 14px;
+      background: #12141a;
+      color: #eceff4;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .header img {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .subtitle {
+      font-size: 11px;
+      color: #9aa5b1;
+    }
+    .card {
+      background: #1b1e27;
+      border: 1px solid #2b303c;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 6px;
+      background: #6c757d;
+    }
+    .dot.ok { background: #3dd68c; }
+    .dot.err { background: #f26d6d; }
+    .track-title {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .track-artist {
+      color: #9aa5b1;
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-bottom: 6px;
+    }
+    .meta {
+      font-size: 11px;
+      color: #8892a0;
+    }
+    .footer {
+      font-size: 11px;
+      color: #7b8494;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <img src="icons/icon48.png" alt="Turntable">
+    <div>
+      <div class="title">Omarchy Turntable</div>
+      <div class="subtitle">YouTube Music Bridge (127.0.0.1)</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span><span id="status-dot" class="dot"></span><span id="status-text">Checking bridge...</span></span>
+      <span id="port-label" class="meta">:26538</span>
+    </div>
+  </div>
+
+  <div id="track-card" class="card" style="display:none;">
+    <div id="track-title" class="track-title"></div>
+    <div id="track-artist" class="track-artist"></div>
+    <div id="queue-meta" class="meta"></div>
+  </div>
+
+  <div class="footer">No data ever leaves your computer.</div>
+  <script src="popup.js"></script>
+</body>
+</html>

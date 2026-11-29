@@ -1,5 +1,9 @@
 # Turntable Plugin for Omarchy
 
+<p align="left">
+  <img src="assets/logo.png" alt="Turntable Logo" width="84" height="84" />
+</p>
+
 An interactive **spinning vinyl turntable stage**, **10-track shifting record sleeve carousel**, **real-time PipeWire audio spectrum visualizer**, and **YouTube Music / MPRIS media controller** for the Omarchy top bar, powered by a zero-dependency **native Rust engine**.
 
 ### Turntable Stage Overlay
@@ -11,7 +15,7 @@ An interactive **spinning vinyl turntable stage**, **10-track shifting record sl
 ## Features
 - **Native Rust Audio & Queue Engine (`src/main.rs`)**: Compiled release binary (`target/release/turntable`) with zero external crate dependencies:
   - **Real-Time 48-Band FFT Spectrum Streamer**: Captures live desktop audio from the default PipeWire / PulseAudio monitor source (`parec`) and streams logarithmically-spaced frequency bands and peak-hold indicators at ~43 FPS.
-  - **Persistent Shifting Queue & Artwork Cache**: Queries YouTube Music InnerTube radio queues (`RDAMVM`) and iTunes catalog metadata to populate 5 Previous (`PREV 5..1`) and 5 Up Next (`NEXT +1..+5`) tracks with locally cached high-resolution artwork under `~/.cache/turntable`.
+  - **Live YouTube Music Queue Bridge (`extension/` + `--bridge`)**: Optional zero-dependency Chrome extension streams your exact YouTube Music Previous/Current/Next queue, Like/Dislike rating, Shuffle, and Repeat state over a loopback-only bridge (`127.0.0.1:26538`) for 1:1 queue accuracy. Falls back to real persisted play history (`PREV`) and album/radio metadata (`NEXT`) for other MPRIS players.
   - **YouTube Music Desktop Actions**: Native support for liking/disliking tracks, toggling shuffle/repeat, seeking ±10 seconds, and jumping directly to the active YouTube Music window.
 - **Top Bar Widget**:
   - Live 16-band audio-reactive spectrum visualizer (click to toggle the Turntable overlay).
@@ -42,6 +46,13 @@ On first load, the plugin automatically compiles the local Rust crate (`cargo bu
 > ```bash
 > omarchy plugin disable omarchy.media
 > ```
+
+### Optional: 1:1 Live YouTube Music Queue Extension
+Chrome's MPRIS interface only reports the currently playing track. To sync your exact YouTube Music Previous & Up Next queue (plus live Like/Dislike, Shuffle, and Repeat states):
+1. Open `chrome://extensions` in Google Chrome (or your Chromium browser).
+2. Enable **Developer mode** (top right).
+3. Click **Load unpacked** and select `~/.config/omarchy/plugins/turntable/extension`.
+4. Reload your YouTube Music tab/webapp — Turntable will immediately mirror your live queue.
 
 ## Usage
 - **Click the spectrum visualizer** on the top bar: Open or close the Turntable stage overlay.

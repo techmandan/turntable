@@ -74,13 +74,14 @@ BarWidget {
     if (popupOpen) triggerQueueFetch()
   }
 
-  IpcHandler {
+  ShellIpc {
     target: "turntable"
     function open(): void { root.open() }
     function close(): void { root.close() }
     function toggle(): void { root.toggle() }
     function shiftNext(): void { root.animateShiftToSlot(1) }
     function shiftPrev(): void { root.animateShiftToSlot(-1) }
+    function jump(steps: int): void { root.animateShiftToSlot(steps) }
     function like(): void { root.doToggleLike() }
     function dislike(): void { root.doToggleDislike() }
   }
@@ -101,6 +102,7 @@ BarWidget {
   // Playback, YouTube Music & Queue State Management
   // -------------------------------------------------------------
   property bool ytmAvailable: true
+  property bool liveBridgeConnected: false
   property string currentRating: "NONE"
   property real lastRatingActionMs: 0
   property bool ytmShuffleActive: false
@@ -108,6 +110,8 @@ BarWidget {
   property string pendingYtmAction: ""
   property string pendingYtmTitle: ""
   property string pendingYtmArtist: ""
+  property int pendingYtmDelta: 0
+  property var queuedYtmAction: null
 
   property bool queueInitialized: false
   property var prevQueue: []
@@ -311,9 +315,33 @@ BarWidget {
       if (exitCode === 0) {
         root.backendReady = true
         root.triggerQueueFetch()
+        if (!bridgeProcess.running) {
+          bridgeProcess.running = true
+        }
         if (root.isPlaying && !spectrumProcess.running) {
           spectrumProcess.running = true
         }
+      }
+    }
+  }
+
+  // Singleton localhost HTTP bridge for live YouTube Music queue extension (127.0.0.1:26538)
+  Process {
+    id: bridgeProcess
+    running: !bootstrapProcess.running
+    command: [root.backendBinPath, "--bridge"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        var trimmed = String(line || "").trim()
+        if (trimmed.indexOf("ytm_state_updated") !== -1) {
+          root.triggerQueueFetch()
+        }
+      }
+    }
+    onExited: function(exitCode) {
+      if (!root.backendReady && !root.bootstrapped && exitCode !== 0) {
+        root.bootstrapped = true
+        bootstrapProcess.running = true
       }
     }
   }
@@ -392,7 +420,8 @@ BarWidget {
       root.backendBinPath,
       "--action", root.pendingYtmAction,
       "--title", root.pendingYtmTitle,
-      "--artist", root.pendingYtmArtist
+      "--artist", root.pendingYtmArtist,
+      "--delta", String(root.pendingYtmDelta)
     ]
     stdout: StdioCollector {
       waitForEnd: true
@@ -405,17 +434,44 @@ BarWidget {
         } catch (e) {}
       }
     }
+    onExited: function() {
+      if (root.queuedYtmAction) {
+        var nextAct = root.queuedYtmAction
+        root.queuedYtmAction = null
+        root.pendingYtmAction = nextAct.action
+        root.pendingYtmTitle = nextAct.title
+        root.pendingYtmArtist = nextAct.artist
+        root.pendingYtmDelta = nextAct.delta
+        ytmActionProcess.running = true
+      }
+    }
+  }
+
+  function dispatchYtmAction(actionName, titleVal, artistVal, deltaVal) {
+    if (!ytmActionProcess.running) {
+      root.pendingYtmAction = actionName
+      root.pendingYtmTitle = titleVal || ""
+      root.pendingYtmArtist = artistVal || ""
+      root.pendingYtmDelta = Number(deltaVal) || 0
+      ytmActionProcess.running = true
+    } else {
+      root.queuedYtmAction = {
+        action: actionName,
+        title: titleVal || "",
+        artist: artistVal || "",
+        delta: Number(deltaVal) || 0
+      }
+    }
   }
 
   function runYtmAction(actionName) {
     var t = (displayedCenterTrack && displayedCenterTrack.title) ? displayedCenterTrack.title : root.title
     var a = (displayedCenterTrack && displayedCenterTrack.artist) ? displayedCenterTrack.artist : root.artist
-    root.pendingYtmAction = actionName
-    root.pendingYtmTitle = t || ""
-    root.pendingYtmArtist = a || ""
-    if (!ytmActionProcess.running) {
-      ytmActionProcess.running = true
-    }
+    dispatchYtmAction(actionName, t || "", a || "", 0)
+  }
+
+  function runYtmJump(deltaSteps, targetTitle) {
+    dispatchYtmAction("jump", targetTitle || "", "", deltaSteps)
   }
 
   function applyFetchedQueue(rawText) {
@@ -432,6 +488,12 @@ BarWidget {
 
     if (parsed.ytmAvailable !== undefined) {
       root.ytmAvailable = !!parsed.ytmAvailable
+    }
+    var isLiveQueue = parsed.queueSource === "ytm-live"
+    root.liveBridgeConnected = !!parsed.liveBridgeConnected
+    if (isLiveQueue) {
+      if (parsed.shuffle !== undefined) root.ytmShuffleActive = !!parsed.shuffle
+      if (parsed.repeat !== undefined) root.ytmRepeatMode = Number(parsed.repeat) || 0
     }
 
     var cur = parsed.current || {}
@@ -478,6 +540,38 @@ BarWidget {
     var fetchedPrev = Array.isArray(parsed.previous) ? parsed.previous : []
     var fetchedNext = Array.isArray(parsed.next) ? parsed.next : []
 
+    // LIVE YOUTUBE MUSIC BRIDGE: always mirror the exact live Previous & Next queue 1:1
+    if (isLiveQueue) {
+      var livePrev = []
+      var liveNext = []
+      for (var lp = 0; lp < 5; lp++) {
+        if (lp < fetchedPrev.length && isValidHistoryTrack(fetchedPrev[lp])) {
+          var lpt = cloneTrackObj(fetchedPrev[lp], safeCenterArt)
+          lpt.needsFill = false
+          livePrev.push(lpt)
+        } else {
+          var phPrev = makeFallbackTrack(-(lp + 1))
+          phPrev.needsFill = false
+          livePrev.push(phPrev)
+        }
+      }
+      for (var ln = 0; ln < 5; ln++) {
+        if (ln < fetchedNext.length && isValidHistoryTrack(fetchedNext[ln])) {
+          var lnt = cloneTrackObj(fetchedNext[ln], safeCenterArt)
+          lnt.needsFill = false
+          liveNext.push(lnt)
+        } else {
+          var phNext = makeFallbackTrack(ln + 1)
+          phNext.needsFill = false
+          liveNext.push(phNext)
+        }
+      }
+      prevQueue = livePrev
+      nextQueue = liveNext
+      root.queueInitialized = true
+      return
+    }
+
     // Append fresh tracks into catalogPool without wiping existing pool tracks
     var mergedPool = []
     var poolSeen = {}
@@ -489,11 +583,10 @@ BarWidget {
       mergedPool.push(cloneTrackObj(item, safeCenterArt))
     }
     for (var i = 0; i < fetchedNext.length; i++) addPoolCandidate(fetchedNext[i])
-    for (var j = 0; j < fetchedPrev.length; j++) addPoolCandidate(fetchedPrev[j])
     for (var k = 0; k < catalogPool.length && mergedPool.length < 40; k++) addPoolCandidate(catalogPool[k])
     catalogPool = mergedPool
 
-    // INITIAL SEED ONLY: populate all 5 prev and 5 next slots once on startup
+    // INITIAL SEED ONLY (fallback mode): populate Next from catalog and Previous ONLY from real played history
     if (!root.queueInitialized) {
       var initUsed = buildUsedMap(displayedCenterTrack, [], [])
       var initPrev = []
@@ -517,7 +610,9 @@ BarWidget {
           initUsed[normTrackKey(pt)] = true
           initPrev.push(pt)
         } else {
-          initPrev.push(pickFreshEdgeTrack(-(pIdx + 1), initUsed))
+          var emptyPrev = makeFallbackTrack(-(pIdx + 1))
+          emptyPrev.needsFill = false
+          initPrev.push(emptyPrev)
         }
       }
       prevQueue = initPrev
@@ -526,8 +621,8 @@ BarWidget {
       return
     }
 
-    // SUBSEQUENT FETCHES: NEVER overwrite valid shifted tracks in prevQueue or nextQueue!
-    // Only fill slots that were marked `needsFill` or are fallback placeholders.
+    // SUBSEQUENT FETCHES (fallback mode): NEVER overwrite valid shifted tracks in prevQueue or nextQueue!
+    // Only fill Next slots that were marked `needsFill` or are fallback placeholders.
     ensureFivePerSide()
     var usedNow = buildUsedMap(displayedCenterTrack, prevQueue, nextQueue)
     var nextChanged = false
@@ -543,9 +638,15 @@ BarWidget {
     var prevChanged = false
     var prevCopy = prevQueue.slice(0, 5)
     for (var pvi = 0; pvi < 5; pvi++) {
-      if (!isValidHistoryTrack(prevCopy[pvi]) || prevCopy[pvi].needsFill) {
-        prevCopy[pvi] = pickFreshEdgeTrack(-(pvi + 1), usedNow)
-        prevChanged = true
+      if (!isValidHistoryTrack(prevCopy[pvi]) && pvi < fetchedPrev.length && isValidHistoryTrack(fetchedPrev[pvi])) {
+        var histTrack = cloneTrackObj(fetchedPrev[pvi], safeCenterArt)
+        var htk = normTitleKey(histTrack)
+        if (htk && !usedNow[htk]) {
+          usedNow[htk] = true
+          histTrack.needsFill = false
+          prevCopy[pvi] = histTrack
+          prevChanged = true
+        }
       }
     }
     if (prevChanged) prevQueue = prevCopy
@@ -801,10 +902,10 @@ BarWidget {
     easing.type: Easing.OutCubic
   }
 
-  // Multi-step MPRIS skip dispatcher when clicking a queue song >1 slot away
+  // Multi-step MPRIS skip dispatcher (fallback when live YTM bridge is not connected)
   Timer {
     id: multiSkipTimer
-    interval: 150
+    interval: 650
     repeat: true
     onTriggered: {
       if (root.pendingSkipSteps <= 0) {
@@ -834,6 +935,9 @@ BarWidget {
     if (steps === 0) return
     steps = Math.max(-5, Math.min(5, steps))
 
+    var targetTrack = trackForSlot(steps)
+    var targetTitle = (targetTrack && isValidHistoryTrack(targetTrack)) ? targetTrack.title : ""
+
     root.lastManualShiftMs = Date.now()
     root.awaitingMprisSettle = true
     mprisSettleTimer.restart()
@@ -848,7 +952,16 @@ BarWidget {
       carouselShiftAnim.start()
     }
 
-    // Dispatch actual MPRIS track changes
+    // When connected to the live YouTube Music bridge, jump directly to the exact
+    // queue track in one atomic DOM click (no multi-skip buffering drops or prev-restart).
+    if (root.liveBridgeConnected) {
+      root.pendingSkipSteps = 0
+      multiSkipTimer.stop()
+      root.runYtmJump(steps, targetTitle)
+      return
+    }
+
+    // Fallback MPRIS track changes for other players (Spotify, MPV, etc.)
     var absSteps = Math.abs(steps)
     var dir = steps > 0 ? 1 : -1
     if (dir > 0) sendMprisNext()

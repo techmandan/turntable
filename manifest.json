@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "turntable",
   "name": "Turntable",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "techmandan",
   "license": "MIT",
   "description": "Interactive vinyl turntable stage, 10-track shifting sleeve carousel, real-time PipeWire audio spectrum visualizer, and YouTube Music / MPRIS media controller for Omarchy",

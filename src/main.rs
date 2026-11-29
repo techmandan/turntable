@@ -23,6 +23,36 @@ fn catalog_file_path() -> PathBuf {
     cache_base_dir().join("catalog_cache.json")
 }
 
+fn live_queue_file_path() -> PathBuf {
+    cache_base_dir().join("ytm_live_queue.json")
+}
+
+fn play_history_file_path() -> PathBuf {
+    cache_base_dir().join("play_history.json")
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn upgrade_ytm_art_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if (trimmed.contains("googleusercontent.com") || trimmed.contains("ggpht.com"))
+        && trimmed.contains("=w")
+    {
+        if let Some(eq_idx) = trimmed.rfind("=w") {
+            return format!("{}=w544-h544-l90-rj", &trimmed[..eq_idx]);
+        }
+    }
+    trimmed.to_string()
+}
+
 // ============================================================================
 // Lightweight RFC 8259 JSON Parser & Serializer (Zero External Dependencies)
 // ============================================================================
@@ -41,6 +71,13 @@ impl JsonVal {
     fn as_str(&self) -> Option<&str> {
         match self {
             JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonVal::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -654,17 +691,84 @@ fn send_ytm_shortcut(mods: &str, key: &str) -> bool {
     false
 }
 
-fn handle_action(action: &str, title: &str, artist: &str) -> JsonVal {
+fn bridge_bind_addr() -> String {
+    env::var("TURNTABLE_BRIDGE_ADDR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1:26538".to_string())
+}
+
+fn try_send_bridge_cmd(cmd: &JsonVal) -> bool {
+    let live_fresh = fs::read_to_string(live_queue_file_path())
+        .ok()
+        .and_then(|s| parse_json(&s))
+        .map(|v| {
+            let ts = v.get_i64("updatedAt", 0);
+            ts > 0 && (now_unix_secs() - ts).abs() <= 90
+        })
+        .unwrap_or(false);
+    if !live_fresh {
+        return false;
+    }
+
+    let body = cmd.to_json_string();
+    let url = format!("http://{}/ytm-cmd", bridge_bind_addr());
+    let out = Command::new("curl")
+        .args([
+            "-fsS",
+            "--max-time",
+            "0.5",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            &body,
+            &url,
+        ])
+        .output();
+    match out {
+        Ok(res) if res.status.success() => true,
+        _ => false,
+    }
+}
+
+fn make_bridge_cmd(action: &str, delta: i64, title: &str) -> JsonVal {
+    let mut m = BTreeMap::new();
+    m.insert("action".to_string(), JsonVal::Str(action.to_string()));
+    if delta != 0 {
+        m.insert("delta".to_string(), JsonVal::Num(delta as f64));
+    }
+    if !title.trim().is_empty() {
+        m.insert("title".to_string(), JsonVal::Str(title.trim().to_string()));
+    }
+    JsonVal::Obj(m)
+}
+
+fn handle_action(action: &str, title: &str, artist: &str, delta: i64) -> JsonVal {
     let act = action.trim().to_ascii_lowercase();
     let ratings = load_ratings();
     let cur_rating = get_track_rating(title, artist, &ratings);
     let mut map = BTreeMap::new();
 
     match act.as_str() {
+        "jump" => {
+            let cmd = make_bridge_cmd("jump", delta, title);
+            let dispatched = try_send_bridge_cmd(&cmd);
+            map.insert("ok".to_string(), JsonVal::Bool(true));
+            map.insert("action".to_string(), JsonVal::Str("jump".to_string()));
+            map.insert("delta".to_string(), JsonVal::Num(delta as f64));
+            map.insert("dispatched".to_string(), JsonVal::Bool(dispatched));
+            map.insert(
+                "via".to_string(),
+                JsonVal::Str(if dispatched { "bridge" } else { "none" }.to_string()),
+            );
+        }
         "like" => {
             let new_rating = if cur_rating == "LIKE" { "NONE" } else { "LIKE" };
             let saved = set_track_rating(title, artist, new_rating);
-            let dispatched = send_ytm_shortcut("SHIFT", "equal");
+            let via_bridge = try_send_bridge_cmd(&make_bridge_cmd("like", 0, title));
+            let dispatched = via_bridge || send_ytm_shortcut("SHIFT", "equal");
             map.insert("ok".to_string(), JsonVal::Bool(true));
             map.insert("action".to_string(), JsonVal::Str("like".to_string()));
             map.insert("rating".to_string(), JsonVal::Str(saved));
@@ -675,7 +779,8 @@ fn handle_action(action: &str, title: &str, artist: &str) -> JsonVal {
         "dislike" => {
             let new_rating = if cur_rating == "DISLIKE" { "NONE" } else { "DISLIKE" };
             let saved = set_track_rating(title, artist, new_rating);
-            let dispatched = send_ytm_shortcut("SHIFT", "minus");
+            let via_bridge = try_send_bridge_cmd(&make_bridge_cmd("dislike", 0, title));
+            let dispatched = via_bridge || send_ytm_shortcut("SHIFT", "minus");
             map.insert("ok".to_string(), JsonVal::Bool(true));
             map.insert("action".to_string(), JsonVal::Str("dislike".to_string()));
             map.insert("rating".to_string(), JsonVal::Str(saved));
@@ -684,13 +789,15 @@ fn handle_action(action: &str, title: &str, artist: &str) -> JsonVal {
             map.insert("artist".to_string(), JsonVal::Str(artist.to_string()));
         }
         "shuffle" => {
-            let dispatched = send_ytm_shortcut("", "s");
+            let via_bridge = try_send_bridge_cmd(&make_bridge_cmd("shuffle", 0, ""));
+            let dispatched = via_bridge || send_ytm_shortcut("", "s");
             map.insert("ok".to_string(), JsonVal::Bool(true));
             map.insert("action".to_string(), JsonVal::Str("shuffle".to_string()));
             map.insert("dispatched".to_string(), JsonVal::Bool(dispatched));
         }
         "repeat" => {
-            let dispatched = send_ytm_shortcut("", "r");
+            let via_bridge = try_send_bridge_cmd(&make_bridge_cmd("repeat", 0, ""));
+            let dispatched = via_bridge || send_ytm_shortcut("", "r");
             map.insert("ok".to_string(), JsonVal::Bool(true));
             map.insert("action".to_string(), JsonVal::Str("repeat".to_string()));
             map.insert("dispatched".to_string(), JsonVal::Bool(dispatched));
@@ -1232,97 +1339,342 @@ fn enrich_track(
     JsonVal::Obj(m)
 }
 
+fn load_play_history() -> Vec<JsonVal> {
+    if let Ok(content) = fs::read_to_string(play_history_file_path()) {
+        if let Some(JsonVal::Arr(arr)) = parse_json(&content) {
+            return arr;
+        }
+    }
+    Vec::new()
+}
+
+fn save_play_history(history: &[JsonVal]) {
+    ensure_dirs();
+    let path = play_history_file_path();
+    let tmp = path.with_extension("json.tmp");
+    let json = JsonVal::Arr(history.to_vec()).to_json_string();
+    if fs::write(&tmp, json).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+fn record_play_history(
+    title: &str,
+    artist: &str,
+    album: &str,
+    art_url: &str,
+    duration: f64,
+) -> Vec<JsonVal> {
+    let mut history = load_play_history();
+    let clean_t = clean_title(title);
+    let t_norm = norm_key(&clean_t);
+    if t_norm.is_empty() || title.trim() == "Nothing playing" {
+        return history;
+    }
+
+    let mut entry = BTreeMap::new();
+    entry.insert("title".to_string(), JsonVal::Str(clean_t));
+    entry.insert("artist".to_string(), JsonVal::Str(artist.trim().to_string()));
+    entry.insert("album".to_string(), JsonVal::Str(album.trim().to_string()));
+    entry.insert("artUrl".to_string(), JsonVal::Str(art_url.to_string()));
+    entry.insert("duration".to_string(), JsonVal::Num(duration));
+    entry.insert("trackNumber".to_string(), JsonVal::Num(0.0));
+
+    if let Some(first) = history.first_mut() {
+        if norm_key(&clean_title(first.get_str("title"))) == t_norm {
+            if let Some(obj) = first.as_obj_mut() {
+                if !art_url.is_empty() {
+                    obj.insert("artUrl".to_string(), JsonVal::Str(art_url.to_string()));
+                }
+                if !album.trim().is_empty() {
+                    obj.insert("album".to_string(), JsonVal::Str(album.trim().to_string()));
+                }
+                if duration > 0.0 {
+                    obj.insert("duration".to_string(), JsonVal::Num(duration));
+                }
+            }
+            save_play_history(&history);
+            return history;
+        }
+    }
+
+    history.retain(|item| norm_key(&clean_title(item.get_str("title"))) != t_norm);
+    history.insert(0, JsonVal::Obj(entry));
+    history.truncate(40);
+    save_play_history(&history);
+    history
+}
+
+fn titles_match(a: &str, b: &str) -> bool {
+    let na = norm_key(&clean_title(a));
+    let nb = norm_key(&clean_title(b));
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    na == nb || (na.len() >= 4 && nb.len() >= 4 && (na.contains(&nb) || nb.contains(&na)))
+}
+
+struct LiveYtmQueue {
+    current: Option<JsonVal>,
+    previous: Vec<JsonVal>,
+    next: Vec<JsonVal>,
+    rating: Option<String>,
+    shuffle: Option<bool>,
+    repeat: Option<i64>,
+}
+
+fn format_live_track(item: &JsonVal, fallback_artist: &str, ratings: &BTreeMap<String, String>) -> Option<JsonVal> {
+    let raw_title = item.get_str("title").trim();
+    if raw_title.is_empty() {
+        return None;
+    }
+    let cleaned = clean_title(raw_title);
+    let artist = {
+        let a = item.get_str("artist").trim();
+        if a.is_empty() {
+            fallback_artist.to_string()
+        } else {
+            a.to_string()
+        }
+    };
+    let album = item.get_str("album").trim().to_string();
+    let art_url = upgrade_ytm_art_url(item.get_str("artUrl"));
+    let duration = {
+        let d = item.get_f64("duration", 0.0);
+        if d > 0.0 {
+            d
+        } else {
+            parse_mmss_duration(item.get_str("durationText"))
+        }
+    };
+    let rating = get_track_rating(&cleaned, &artist, ratings);
+
+    let mut m = BTreeMap::new();
+    m.insert("title".to_string(), JsonVal::Str(cleaned));
+    m.insert("artist".to_string(), JsonVal::Str(artist));
+    m.insert("album".to_string(), JsonVal::Str(album));
+    m.insert("artUrl".to_string(), JsonVal::Str(art_url));
+    m.insert("trackNumber".to_string(), JsonVal::Num(0.0));
+    m.insert("discNumber".to_string(), JsonVal::Num(1.0));
+    m.insert("duration".to_string(), JsonVal::Num(duration));
+    m.insert("rating".to_string(), JsonVal::Str(rating));
+    Some(JsonVal::Obj(m))
+}
+
+fn try_load_live_ytm_queue(
+    title: &str,
+    artist: &str,
+    ratings: &BTreeMap<String, String>,
+) -> Option<LiveYtmQueue> {
+    let content = fs::read_to_string(live_queue_file_path()).ok()?;
+    let parsed = parse_json(&content)?;
+    let updated_at = parsed.get_i64("updatedAt", 0);
+    if updated_at <= 0 || (now_unix_secs() - updated_at).abs() > 21600 {
+        return None;
+    }
+
+    let items = parsed.get("items").and_then(|v| v.as_arr())?;
+    if items.is_empty() {
+        return None;
+    }
+
+    let raw_idx = parsed.get_i64("currentIndex", -1);
+    let reported_idx = if raw_idx >= 0 && (raw_idx as usize) < items.len() {
+        Some(raw_idx as usize)
+    } else {
+        None
+    };
+
+    // Match the currently playing MPRIS track against the live YouTube Music queue.
+    // If MPRIS is temporarily 1-2 tracks ahead/behind the DOM selection during a skip,
+    // re-center around the matching item so Prev/Next stay 1:1 with YouTube Music.
+    let mut matched_idx: Option<usize> = None;
+    if title.trim().is_empty() {
+        matched_idx = reported_idx;
+    } else {
+        if let Some(ri) = reported_idx {
+            if titles_match(items[ri].get_str("title"), title) {
+                matched_idx = Some(ri);
+            }
+        }
+        if matched_idx.is_none() {
+            if let Some(ri) = reported_idx {
+                for delta in [1isize, -1, 2, -2, 3, -3] {
+                    let cand = ri as isize + delta;
+                    if cand >= 0 && (cand as usize) < items.len() {
+                        if titles_match(items[cand as usize].get_str("title"), title) {
+                            matched_idx = Some(cand as usize);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matched_idx.is_none() {
+            for (idx, item) in items.iter().enumerate() {
+                if titles_match(item.get_str("title"), title) {
+                    matched_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+    }
+
+    let center_idx = matched_idx?;
+
+    let mut prev_list = Vec::new();
+    let start_prev = center_idx.saturating_sub(5);
+    for i in (start_prev..center_idx).rev() {
+        if let Some(t) = format_live_track(&items[i], artist, ratings) {
+            prev_list.push(t);
+        }
+    }
+
+    let mut next_list = Vec::new();
+    let end_next = (center_idx + 6).min(items.len());
+    for item in &items[(center_idx + 1)..end_next] {
+        if let Some(t) = format_live_track(item, artist, ratings) {
+            next_list.push(t);
+        }
+    }
+
+    let current = format_live_track(&items[center_idx], artist, ratings);
+    let rating_str = parsed.get_str("rating").trim().to_ascii_uppercase();
+    let rating = if rating_str == "LIKE" || rating_str == "DISLIKE" || rating_str == "NONE" {
+        Some(rating_str)
+    } else {
+        None
+    };
+    let shuffle = parsed.get("shuffle").and_then(|v| v.as_bool());
+    let repeat = parsed.get("repeat").and_then(|v| v.as_i64());
+
+    Some(LiveYtmQueue {
+        current,
+        previous: prev_list,
+        next: next_list,
+        rating,
+        shuffle,
+        repeat,
+    })
+}
+
 fn build_queue(title: &str, artist: &str, album: &str, art_url: &str) -> JsonVal {
     let ratings = load_ratings();
     let ytm_info = detect_ytm_window();
     let cached_mpris_art = cache_local_mpris_art(art_url, title, artist);
-    let (album_tracks, artist_tracks) = query_tracks(title, artist, album);
-
     let target_norm = norm_key(&clean_title(title));
-    let mut current_idx: Option<usize> = None;
-    for (i, t) in album_tracks.iter().enumerate() {
-        let tn = norm_key(&clean_title(t.get_str("title")));
-        if !tn.is_empty()
-            && (tn == target_norm
-                || (!target_norm.is_empty() && (target_norm.contains(&tn) || tn.contains(&target_norm))))
-        {
-            current_idx = Some(i);
-            break;
-        }
-    }
 
     let mut prev_list: Vec<JsonVal> = Vec::new();
     let mut next_list: Vec<JsonVal> = Vec::new();
-    let mut used_norms: HashSet<String> = HashSet::new();
-    if !target_norm.is_empty() {
-        used_norms.insert(target_norm.clone());
-    }
+    let mut remote_art = String::new();
+    let mut current_duration = 0.0f64;
+    let mut queue_source = "fallback";
+    let mut live_rating: Option<String> = None;
+    let mut live_shuffle: Option<bool> = None;
+    let mut live_repeat: Option<i64> = None;
 
-    if let Some(cidx) = current_idx {
-        let start_prev = cidx.saturating_sub(5);
-        for i in (start_prev..cidx).rev() {
-            let tc = enrich_track(&album_tracks[i], artist, &ratings);
+    if let Some(live) = try_load_live_ytm_queue(title, artist, &ratings) {
+        queue_source = "ytm-live";
+        prev_list = live.previous;
+        next_list = live.next;
+        live_rating = live.rating;
+        live_shuffle = live.shuffle;
+        live_repeat = live.repeat;
+        if let Some(cur) = live.current {
+            remote_art = cur.get_str("artUrl").to_string();
+            current_duration = cur.get_f64("duration", 0.0);
+        }
+    } else {
+        let (album_tracks, artist_tracks) = query_tracks(title, artist, album);
+
+        let mut current_idx: Option<usize> = None;
+        for (i, t) in album_tracks.iter().enumerate() {
+            let tn = norm_key(&clean_title(t.get_str("title")));
+            if !tn.is_empty()
+                && (tn == target_norm
+                    || (!target_norm.is_empty()
+                        && (target_norm.contains(&tn) || tn.contains(&target_norm))))
+            {
+                current_idx = Some(i);
+                break;
+            }
+        }
+
+        let mut used_norms: HashSet<String> = HashSet::new();
+        if !target_norm.is_empty() {
+            used_norms.insert(target_norm.clone());
+        }
+
+        // Populate Previous from REAL played history first (never fabricate future radio songs as Previous)
+        let history = load_play_history();
+        for h in &history {
+            if prev_list.len() >= 5 {
+                break;
+            }
+            let tc = enrich_track(h, artist, &ratings);
             let nk = norm_key(tc.get_str("title"));
             if nk.len() > 1 && used_norms.insert(nk) {
                 prev_list.push(tc);
             }
         }
-        let end_next = (cidx + 6).min(album_tracks.len());
-        for i in (cidx + 1)..end_next {
-            let tc = enrich_track(&album_tracks[i], artist, &ratings);
-            let nk = norm_key(tc.get_str("title"));
-            if nk.len() > 1 && used_norms.insert(nk) {
-                next_list.push(tc);
+
+        if let Some(cidx) = current_idx {
+            let end_next = (cidx + 6).min(album_tracks.len());
+            for i in (cidx + 1)..end_next {
+                let tc = enrich_track(&album_tracks[i], artist, &ratings);
+                let nk = norm_key(tc.get_str("title"));
+                if nk.len() > 1 && used_norms.insert(nk) {
+                    next_list.push(tc);
+                }
             }
         }
-    }
 
-    for t in artist_tracks.iter().chain(album_tracks.iter()) {
-        if prev_list.len() >= 5 && next_list.len() >= 5 {
-            break;
-        }
-        let tc = enrich_track(t, artist, &ratings);
-        let nk = norm_key(tc.get_str("title"));
-        if nk.len() <= 1
-            || (!target_norm.is_empty() && (nk.contains(&target_norm) || target_norm.contains(&nk)))
-            || !used_norms.insert(nk)
-        {
-            continue;
-        }
-        if next_list.len() < 5 {
-            next_list.push(tc);
-        } else if prev_list.len() < 5 {
-            prev_list.push(tc);
-        }
-    }
-
-    let mut remote_art = String::new();
-    let mut current_duration = 0.0f64;
-    if let Some(cidx) = current_idx {
-        remote_art = album_tracks[cidx].get_str("artUrl").to_string();
-        current_duration = album_tracks[cidx].get_f64("duration", 0.0);
-    }
-    if remote_art.is_empty() {
-        for t in &artist_tracks {
-            let tn = norm_key(&clean_title(t.get_str("title")));
-            if !tn.is_empty() && (tn == target_norm || target_norm.contains(&tn) || tn.contains(&target_norm)) {
-                remote_art = t.get_str("artUrl").to_string();
-                current_duration = t.get_f64("duration", 0.0);
+        for t in artist_tracks.iter().chain(album_tracks.iter()) {
+            if next_list.len() >= 5 {
                 break;
             }
+            let tc = enrich_track(t, artist, &ratings);
+            let nk = norm_key(tc.get_str("title"));
+            if nk.len() <= 1
+                || (!target_norm.is_empty()
+                    && (nk.contains(&target_norm) || target_norm.contains(&nk)))
+                || !used_norms.insert(nk)
+            {
+                continue;
+            }
+            next_list.push(tc);
         }
-    }
-    if remote_art.is_empty() {
-        if let Some(first) = artist_tracks.first() {
-            remote_art = first.get_str("artUrl").to_string();
-            if current_duration <= 0.0 {
-                current_duration = first.get_f64("duration", 0.0);
+
+        if let Some(cidx) = current_idx {
+            remote_art = album_tracks[cidx].get_str("artUrl").to_string();
+            current_duration = album_tracks[cidx].get_f64("duration", 0.0);
+        }
+        if remote_art.is_empty() {
+            for t in &artist_tracks {
+                let tn = norm_key(&clean_title(t.get_str("title")));
+                if !tn.is_empty()
+                    && (tn == target_norm
+                        || target_norm.contains(&tn)
+                        || tn.contains(&target_norm))
+                {
+                    remote_art = t.get_str("artUrl").to_string();
+                    current_duration = t.get_f64("duration", 0.0);
+                    break;
+                }
+            }
+        }
+        if remote_art.is_empty() {
+            if let Some(first) = artist_tracks.first() {
+                remote_art = first.get_str("artUrl").to_string();
+                if current_duration <= 0.0 {
+                    current_duration = first.get_f64("duration", 0.0);
+                }
             }
         }
     }
 
     // Download & cache high-res remote artwork locally in parallel threads so Qt Quick
-    // renders local 600x600 files with zero network lag or progressive blur!
+    // renders local files with zero network lag or progressive blur!
     let mut urls_to_cache: Vec<String> = Vec::new();
     if !remote_art.is_empty() {
         urls_to_cache.push(remote_art.clone());
@@ -1358,7 +1710,7 @@ fn build_queue(title: &str, artist: &str, album: &str, art_url: &str) -> JsonVal
         .cloned()
         .unwrap_or_else(|| remote_art.clone());
 
-    // Prefer high-res 600x600 cached artwork when available so center vinyl art is ultra-sharp
+    // Prefer high-res cached artwork when available so center vinyl art is ultra-sharp
     let effective_current_art = if cached_remote_art.starts_with("file://") {
         cached_remote_art.clone()
     } else if !cached_mpris_art.is_empty() {
@@ -1366,6 +1718,9 @@ fn build_queue(title: &str, artist: &str, album: &str, art_url: &str) -> JsonVal
     } else {
         cached_remote_art.clone()
     };
+
+    // Record the currently playing track in persistent history so fallback mode always has real Previous tracks
+    let _ = record_play_history(title, artist, album, &effective_current_art, current_duration);
 
     for item in prev_list.iter_mut().chain(next_list.iter_mut()) {
         let orig = item.get_str("artUrl").to_string();
@@ -1437,7 +1792,7 @@ fn build_queue(title: &str, artist: &str, album: &str, art_url: &str) -> JsonVal
     prev_list.truncate(5);
     next_list.truncate(5);
 
-    let cur_rating = get_track_rating(title, artist, &ratings);
+    let cur_rating = live_rating.unwrap_or_else(|| get_track_rating(title, artist, &ratings));
     let mut current_item = BTreeMap::new();
     current_item.insert(
         "title".to_string(),
@@ -1457,6 +1812,17 @@ fn build_queue(title: &str, artist: &str, album: &str, art_url: &str) -> JsonVal
     let mut out = BTreeMap::new();
     out.insert("ytmAvailable".to_string(), JsonVal::Bool(ytm_info.available));
     out.insert("ytmWindowClass".to_string(), JsonVal::Str(ytm_info.class));
+    out.insert("queueSource".to_string(), JsonVal::Str(queue_source.to_string()));
+    out.insert(
+        "liveBridgeConnected".to_string(),
+        JsonVal::Bool(queue_source == "ytm-live"),
+    );
+    if let Some(sh) = live_shuffle {
+        out.insert("shuffle".to_string(), JsonVal::Bool(sh));
+    }
+    if let Some(rp) = live_repeat {
+        out.insert("repeat".to_string(), JsonVal::Num(rp as f64));
+    }
     out.insert("current".to_string(), JsonVal::Obj(current_item));
     out.insert("previous".to_string(), JsonVal::Arr(prev_list));
     out.insert("next".to_string(), JsonVal::Arr(next_list));
@@ -1703,6 +2069,193 @@ fn run_spectrum_streamer() {
     }
 }
 
+// ============================================================================
+// Localhost HTTP Bridge for Live YouTube Music Queue Extension (--bridge)
+// ============================================================================
+
+fn write_http_response(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    body: &str,
+) {
+    use std::io::Write;
+    let resp = format!(
+        "HTTP/1.1 {}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
+         Connection: close\r\n\r\n{}",
+        status,
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn run_bridge_server() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let bridge_addr = bridge_bind_addr();
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    const MAX_BODY_BYTES: usize = 512 * 1024;
+
+    let listener = match TcpListener::bind(&bridge_addr) {
+        Ok(l) => l,
+        Err(e) if e.kind() == ErrorKind::AddrInUse => {
+            // Another monitor instance already owns the singleton localhost bridge.
+            return;
+        }
+        Err(_) => return,
+    };
+
+    let mut seq: u64 = 0;
+    let mut pending_cmds: Vec<JsonVal> = Vec::new();
+
+    for incoming in listener.incoming() {
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 2048];
+        let mut header_end: Option<usize> = None;
+
+        while buf.len() < MAX_HEADER_BYTES {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let Some(hdr_end) = header_end else {
+            write_http_response(&mut stream, "400 Bad Request", "{\"ok\":false}");
+            continue;
+        };
+
+        let header_str = String::from_utf8_lossy(&buf[..hdr_end]);
+        let mut lines = header_str.lines();
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+
+        if method == "OPTIONS" {
+            write_http_response(&mut stream, "204 No Content", "");
+            continue;
+        }
+
+        if method == "GET" && path == "/health" {
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "{\"ok\":true,\"service\":\"turntable-bridge\"}",
+            );
+            continue;
+        }
+
+        if method == "GET" && path == "/ytm-cmd" {
+            let drained = std::mem::take(&mut pending_cmds);
+            let mut resp_obj = BTreeMap::new();
+            resp_obj.insert("ok".to_string(), JsonVal::Bool(true));
+            resp_obj.insert("commands".to_string(), JsonVal::Arr(drained));
+            let resp_body = JsonVal::Obj(resp_obj).to_json_string();
+            write_http_response(&mut stream, "200 OK", &resp_body);
+            continue;
+        }
+
+        if method == "POST" && (path == "/ytm-state" || path == "/ytm-cmd") {
+            let mut content_len: usize = 0;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            if content_len == 0 || content_len > MAX_BODY_BYTES {
+                write_http_response(&mut stream, "400 Bad Request", "{\"ok\":false}");
+                continue;
+            }
+
+            let mut body_bytes = buf[hdr_end..].to_vec();
+            while body_bytes.len() < content_len {
+                let remaining = content_len - body_bytes.len();
+                let to_read = remaining.min(tmp.len());
+                match stream.read(&mut tmp[..to_read]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => body_bytes.extend_from_slice(&tmp[..n]),
+                }
+            }
+            if body_bytes.len() > content_len {
+                body_bytes.truncate(content_len);
+            }
+
+            let body_text = String::from_utf8_lossy(&body_bytes);
+            if path == "/ytm-cmd" {
+                if let Some(cmd_val @ JsonVal::Obj(_)) = parse_json(&body_text) {
+                    if pending_cmds.len() >= 16 {
+                        pending_cmds.remove(0);
+                    }
+                    pending_cmds.push(cmd_val);
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        &format!("{{\"ok\":true,\"queued\":{}}}", pending_cmds.len()),
+                    );
+                } else {
+                    write_http_response(&mut stream, "400 Bad Request", "{\"ok\":false}");
+                }
+                continue;
+            }
+
+            if let Some(JsonVal::Obj(mut map)) = parse_json(&body_text) {
+                map.insert("updatedAt".to_string(), JsonVal::Num(now_unix_secs() as f64));
+                ensure_dirs();
+                let dst = live_queue_file_path();
+                let tmp_path = dst.with_extension("json.tmp");
+                let serialized = JsonVal::Obj(map).to_json_string();
+                if fs::write(&tmp_path, serialized).is_ok() {
+                    let _ = fs::rename(&tmp_path, &dst);
+                }
+
+                seq += 1;
+                let event = format!("{{\"event\":\"ytm_state_updated\",\"seq\":{}}}\n", seq);
+                let mut stdout_lock = std::io::stdout().lock();
+                let _ = stdout_lock.write_all(event.as_bytes());
+                let _ = stdout_lock.flush();
+
+                let drained = std::mem::take(&mut pending_cmds);
+                let mut resp_obj = BTreeMap::new();
+                resp_obj.insert("ok".to_string(), JsonVal::Bool(true));
+                resp_obj.insert("commands".to_string(), JsonVal::Arr(drained));
+                let resp_body = JsonVal::Obj(resp_obj).to_json_string();
+                write_http_response(&mut stream, "200 OK", &resp_body);
+            } else {
+                write_http_response(&mut stream, "400 Bad Request", "{\"ok\":false}");
+            }
+            continue;
+        }
+
+        write_http_response(&mut stream, "404 Not Found", "{\"ok\":false}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut title = String::new();
@@ -1710,13 +2263,19 @@ fn main() {
     let mut album = String::new();
     let mut art = String::new();
     let mut action = String::new();
+    let mut delta: i64 = 0;
     let mut spectrum_mode = false;
+    let mut bridge_mode = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--spectrum" => {
                 spectrum_mode = true;
+                i += 1;
+            }
+            "--bridge" => {
+                bridge_mode = true;
                 i += 1;
             }
             "--title" if i + 1 < args.len() => {
@@ -1739,6 +2298,10 @@ fn main() {
                 action = args[i + 1].clone();
                 i += 2;
             }
+            "--delta" if i + 1 < args.len() => {
+                delta = args[i + 1].parse::<i64>().unwrap_or(0);
+                i += 2;
+            }
             _ => {
                 i += 1;
             }
@@ -1750,10 +2313,217 @@ fn main() {
         return;
     }
 
+    if bridge_mode {
+        run_bridge_server();
+        return;
+    }
+
     let out = if !action.is_empty() {
-        handle_action(&action, &title, &artist)
+        handle_action(&action, &title, &artist, delta)
     } else {
         build_queue(&title, &artist, &album, &art)
     };
     println!("{}", out.to_json_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_temp_cache<F: FnOnce(&Path)>(f: F) {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = env::temp_dir().join(format!(
+            "turntable_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prev_xdg = env::var("XDG_CACHE_HOME").ok();
+        env::set_var("XDG_CACHE_HOME", &dir);
+        f(&dir);
+        match prev_xdg {
+            Some(v) => env::set_var("XDG_CACHE_HOME", v),
+            None => env::remove_var("XDG_CACHE_HOME"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn http_exchange(addr: &str, raw_req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect to test bridge");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        stream.write_all(raw_req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp);
+        resp
+    }
+
+    #[test]
+    fn test_clean_title_and_matching() {
+        assert_eq!(clean_title("Don't Stop Believin' (2022 Remaster)"), "Don't Stop Believin'");
+        assert_eq!(clean_title("Lose You To Love Me (Official Music Video)"), "Lose You To Love Me");
+        assert!(titles_match("Dream On (Remastered)", "Dream On"));
+        assert!(titles_match("Lose You To Love Me (Official Music Video)", "Lose You To Love Me"));
+        assert!(!titles_match("Dream On", "Thunderstruck"));
+    }
+
+    #[test]
+    fn test_upgrade_ytm_art_url() {
+        let small = "https://lh3.googleusercontent.com/abc123=w60-h60-l90-rj";
+        assert_eq!(
+            upgrade_ytm_art_url(small),
+            "https://lh3.googleusercontent.com/abc123=w544-h544-l90-rj"
+        );
+        let non_ytm = "https://example.com/cover.jpg";
+        assert_eq!(upgrade_ytm_art_url(non_ytm), non_ytm);
+    }
+
+    #[test]
+    fn test_parse_mmss_duration() {
+        assert_eq!(parse_mmss_duration("3:27"), 207.0);
+        assert_eq!(parse_mmss_duration("2:17:03"), 8223.0);
+        assert_eq!(parse_mmss_duration(""), 0.0);
+    }
+
+    #[test]
+    fn test_live_queue_exact_match_and_recentering() {
+        with_temp_cache(|_dir| {
+            ensure_dirs();
+            let live_json = format!(
+                r#"{{"updatedAt":{},"source":"ytm-extension","currentIndex":2,"rating":"LIKE","shuffle":true,"repeat":1,"items":[
+                    {{"title":"Track 0","artist":"Artist 0","artUrl":"","durationText":"3:00"}},
+                    {{"title":"Track 1","artist":"Artist 1","artUrl":"","durationText":"3:10"}},
+                    {{"title":"Track 2","artist":"Artist 2","artUrl":"","durationText":"3:20"}},
+                    {{"title":"Track 3","artist":"Artist 3","artUrl":"","durationText":"3:30"}},
+                    {{"title":"Track 4","artist":"Artist 4","artUrl":"","durationText":"3:40"}},
+                    {{"title":"Track 5","artist":"Artist 5","artUrl":"","durationText":"3:50"}}
+                ]}}"#,
+                now_unix_secs()
+            );
+            fs::write(live_queue_file_path(), live_json).unwrap();
+            let ratings = BTreeMap::new();
+
+            // Exact match on Track 2
+            let m = try_load_live_ytm_queue("Track 2", "Artist 2", &ratings).expect("exact match");
+            assert_eq!(m.previous.len(), 2);
+            assert_eq!(m.previous[0].get_str("title"), "Track 1");
+            assert_eq!(m.previous[1].get_str("title"), "Track 0");
+            assert_eq!(m.next.len(), 3);
+            assert_eq!(m.next[0].get_str("title"), "Track 3");
+            assert_eq!(m.next[1].get_str("title"), "Track 4");
+            assert_eq!(m.next[2].get_str("title"), "Track 5");
+            assert_eq!(m.rating.as_deref(), Some("LIKE"));
+            assert_eq!(m.shuffle, Some(true));
+            assert_eq!(m.repeat, Some(1));
+
+            // Re-centering when MPRIS already advanced +2 to Track 4
+            let m2 = try_load_live_ytm_queue("Track 4", "Artist 4", &ratings).expect("recenter +2");
+            assert_eq!(m2.previous[0].get_str("title"), "Track 3");
+            assert_eq!(m2.previous[1].get_str("title"), "Track 2");
+            assert_eq!(m2.next[0].get_str("title"), "Track 5");
+
+            // Unrelated track (e.g. Spotify) returns None so fallback kicks in
+            assert!(try_load_live_ytm_queue("Completely Different Song", "Other", &ratings).is_none());
+        });
+    }
+
+    #[test]
+    fn test_play_history_deduplication_and_ordering() {
+        with_temp_cache(|_dir| {
+            record_play_history("Song A", "Artist A", "", "", 200.0);
+            record_play_history("Song B", "Artist B", "", "", 210.0);
+            record_play_history("Song B", "Artist B", "Album B", "file:///art.jpg", 210.0);
+            let hist = record_play_history("Song C", "Artist C", "", "", 220.0);
+            assert_eq!(hist.len(), 3);
+            assert_eq!(hist[0].get_str("title"), "Song C");
+            assert_eq!(hist[1].get_str("title"), "Song B");
+            assert_eq!(hist[1].get_str("album"), "Album B");
+            assert_eq!(hist[2].get_str("title"), "Song A");
+        });
+    }
+
+    #[test]
+    fn test_bridge_http_state_and_command_queue_integration() {
+        with_temp_cache(|_dir| {
+            // Pick a free ephemeral port so we never collide with the live bridge on :26538
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let addr = format!("127.0.0.1:{}", port);
+
+            let prev_addr = env::var("TURNTABLE_BRIDGE_ADDR").ok();
+            env::set_var("TURNTABLE_BRIDGE_ADDR", &addr);
+
+            let child_addr = addr.clone();
+            let bin = env::current_exe().unwrap();
+            // Spawn our own test server in a background thread
+            let _handle = thread::spawn(move || {
+                let _ = (&bin, &child_addr);
+                run_bridge_server();
+            });
+            thread::sleep(Duration::from_millis(120));
+
+            // 1. GET /health
+            let health = http_exchange(&addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(health.contains("200 OK"), "health resp: {}", health);
+            assert!(health.contains("turntable-bridge"));
+
+            // 2. OPTIONS CORS preflight
+            let opts = http_exchange(&addr, "OPTIONS /ytm-state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(opts.contains("204 No Content"));
+            assert!(opts.contains("Access-Control-Allow-Private-Network: true"));
+
+            // 3. POST /ytm-cmd queues jump +2 and like
+            let cmd1 = r#"{"action":"jump","delta":2,"title":"Dream On"}"#;
+            let post_cmd1 = format!(
+                "POST /ytm-cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                cmd1.len(),
+                cmd1
+            );
+            let r1 = http_exchange(&addr, &post_cmd1);
+            assert!(r1.contains("200 OK") && r1.contains("\"queued\":1"), "r1: {}", r1);
+
+            let cmd2 = r#"{"action":"like"}"#;
+            let post_cmd2 = format!(
+                "POST /ytm-cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                cmd2.len(),
+                cmd2
+            );
+            let r2 = http_exchange(&addr, &post_cmd2);
+            assert!(r2.contains("200 OK") && r2.contains("\"queued\":2"), "r2: {}", r2);
+
+            // 4. GET /ytm-cmd drains both in FIFO order
+            let drained = http_exchange(&addr, "GET /ytm-cmd HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(drained.contains("Dream On") && drained.contains("\"delta\":2"));
+            assert!(drained.contains("\"action\":\"like\""));
+
+            // 5. Second GET /ytm-cmd is now empty
+            let empty = http_exchange(&addr, "GET /ytm-cmd HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(empty.contains("\"commands\":[]"), "empty: {}", empty);
+
+            // 6. POST /ytm-state writes ytm_live_queue.json
+            let state_body = r#"{"source":"ytm-extension","currentIndex":0,"items":[{"title":"Alpha","artist":"Beta","artUrl":"","durationText":"3:00"}]}"#;
+            let post_state = format!(
+                "POST /ytm-state HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                state_body.len(),
+                state_body
+            );
+            let rs = http_exchange(&addr, &post_state);
+            assert!(rs.contains("200 OK"), "rs: {}", rs);
+            let saved = fs::read_to_string(live_queue_file_path()).expect("live queue saved");
+            assert!(saved.contains("\"Alpha\"") && saved.contains("\"updatedAt\""));
+
+            match prev_addr {
+                Some(v) => env::set_var("TURNTABLE_BRIDGE_ADDR", v),
+                None => env::remove_var("TURNTABLE_BRIDGE_ADDR"),
+            }
+        });
+    }
 }
